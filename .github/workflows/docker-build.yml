@@ -7,46 +7,56 @@ on:
     paths:
       - buildinfo.json
       - build.py
-      - 'docker/**'
+      - "docker/**"
   workflow_call:
     inputs:
       previous_sha:
         type: string
         required: false
-        default: ''
+        default: ""
       checkout_ref:
         type: string
         required: false
-        default: ''
+        default: ""
   # workaround for #526
   workflow_dispatch:
 
 jobs:
   build:
     runs-on: ubuntu-latest
-    steps:
 
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
       - name: Checkout
         uses: actions/checkout@v6
         with:
           ref: ${{ inputs.checkout_ref || github.sha }}
           fetch-depth: 0
 
+      - name: Set image name
+        run: |
+          echo "IMAGE_NAME=ghcr.io/${GITHUB_REPOSITORY,,}" >> "$GITHUB_ENV"
+
       - name: Set up QEMU
         uses: docker/setup-qemu-action@v4
 
       - name: Build and push changed images
-        if: ${{ env.DOCKER_USERNAME != '' && env.DOCKER_PASSWORD != '' }}
         env:
-          DOCKER_PASSWORD: ${{ secrets.DOCKER_PASSWORD }}
-          DOCKER_USERNAME: ${{ secrets.DOCKER_USERNAME }}
+          DOCKER_REGISTRY: ghcr.io
+          DOCKER_PASSWORD: ${{ secrets.GITHUB_TOKEN }}
+          DOCKER_USERNAME: ${{ github.actor }}
           PREVIOUS_SHA: ${{ inputs.previous_sha || github.event.before }}
         run: |
           args=(--push-tags --multiarch --both)
+
           # Runtime/build changes and manual runs rebuild all current versions.
           if [[ -n "$PREVIOUS_SHA" ]] && git cat-file -e "$PREVIOUS_SHA^{commit}" 2>/dev/null; then
             if git diff --quiet "$PREVIOUS_SHA" HEAD -- docker build.py; then
               args+=(--changed-from "$PREVIOUS_SHA")
             fi
           fi
+
           ./build.py "${args[@]}"
