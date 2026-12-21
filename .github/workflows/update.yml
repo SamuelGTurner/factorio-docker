@@ -9,6 +9,10 @@ jobs:
   check:
     runs-on: ubuntu-latest
     if: github.event_name != 'schedule' || github.repository == 'SamuelGTurner/factorio-docker'
+
+    permissions:
+      contents: write
+
     outputs:
       sha: ${{ steps.update.outputs.sha }}
 
@@ -22,12 +26,154 @@ jobs:
           ./update.sh
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  # Pushes made with GITHUB_TOKEN do not trigger other workflows, so build explicitly.
+  # Pushes made with GITHUB_TOKEN do not trigger other workflows,
+  # so build explicitly.
   build:
     needs: check
     if: needs.check.outputs.sha != github.sha
+    permissions:
+      contents: read
+      packages: write
     uses: ./.github/workflows/docker-build.yml
     with:
       previous_sha: ${{ github.sha }}
       checkout_ref: ${{ needs.check.outputs.sha }}
     secrets: inherit
+
+  # Create a GitHub release after the Docker images build successfully.
+  release:
+    needs: [check, build]
+    if: needs.check.outputs.sha != github.sha
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: write
+
+    steps:
+      - name: Checkout updated repository
+        uses: actions/checkout@v6
+        with:
+          ref: ${{ needs.check.outputs.sha }}
+
+      - name: Get Factorio versions
+        id: versions
+        run: |
+          LATEST=$(jq -r 'to_entries[] | select(.value.tags | index("latest")) | .key' buildinfo.json)
+          STABLE=$(jq -r 'to_entries[] | select(.value.tags | index("stable")) | .key' buildinfo.json)
+
+          echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
+          echo "stable=$STABLE" >> "$GITHUB_OUTPUT"
+
+          echo "Latest Factorio version: $LATEST"
+          echo "Stable Factorio version: $STABLE"
+
+      - name: Fetch Factorio changelog
+        env:
+          LATEST: ${{ steps.versions.outputs.latest }}
+          STABLE: ${{ steps.versions.outputs.stable }}
+        run: |
+          curl -fsSL \
+            https://raw.githubusercontent.com/wube/factorio-data/master/changelog.txt \
+            -o factorio-changelog.txt
+
+          extract_changelog() {
+            local version="$1"
+
+            awk -v version="$version" '
+              /^Version: / {
+                if (found) exit
+                if ($2 == version) found=1
+              }
+              found { print }
+            ' factorio-changelog.txt
+          }
+
+          {
+            echo "# Factorio $LATEST"
+            echo
+
+            extract_changelog "$LATEST"
+
+            if [[ "$STABLE" != "$LATEST" ]]; then
+              echo
+              echo "---"
+              echo
+              echo "# Factorio $STABLE"
+              echo
+
+              extract_changelog "$STABLE"
+            fi
+
+            echo
+            echo "---"
+            echo
+            echo "Official changelog: https://wiki.factorio.com/Version_history"
+          } > release-notes.md
+
+      - name: Add Docker image instructions
+        env:
+          LATEST: ${{ steps.versions.outputs.latest }}
+          STABLE: ${{ steps.versions.outputs.stable }}
+        run: |
+          IMAGE="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/factorio"
+
+          {
+            echo
+            echo "---"
+            echo
+            echo "## Docker images"
+            echo
+            echo "All images are available from GitHub Container Registry:"
+            echo
+            echo "\`$IMAGE\`"
+            echo
+            echo "### Latest (experimental)"
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE:latest"
+            echo '```'
+            echo
+            echo "### Stable"
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE:stable"
+            echo '```'
+            echo
+            echo "### Specific versions"
+            echo
+            echo "Experimental: \`$LATEST\`"
+            echo
+            echo '```bash'
+            echo "docker pull $IMAGE:$LATEST"
+            echo '```'
+
+            if [[ "$STABLE" != "$LATEST" ]]; then
+              echo
+              echo "Stable: \`$STABLE\`"
+              echo
+              echo '```bash'
+              echo "docker pull $IMAGE:$STABLE"
+              echo '```'
+            fi
+
+            echo
+            echo "### Rootless images"
+            echo
+            echo "Rootless variants are also available. To use a rootless image, append \`-rootless\` to the desired tag."
+          } >> release-notes.md
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          LATEST: ${{ steps.versions.outputs.latest }}
+          STABLE: ${{ steps.versions.outputs.stable }}
+          UPDATE_SHA: ${{ needs.check.outputs.sha }}
+        run: |
+          RELEASE_TAG="factorio-${LATEST}-stable-${STABLE}"
+          RELEASE_TITLE="Factorio ${LATEST} (stable: ${STABLE})"
+
+          gh release create "$RELEASE_TAG" \
+            --repo "$GITHUB_REPOSITORY" \
+            --target "$UPDATE_SHA" \
+            --title "$RELEASE_TITLE" \
+            --notes-file release-notes.md
