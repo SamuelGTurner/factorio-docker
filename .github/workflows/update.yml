@@ -3,7 +3,14 @@ name: Check Update
 on:
   schedule:
     - cron: "0 15 * * *"
+
   workflow_dispatch:
+    inputs:
+      force_release:
+        description: "Create a release even if there is no new Factorio update"
+        required: false
+        type: boolean
+        default: false
 
 jobs:
   check:
@@ -15,6 +22,8 @@ jobs:
 
     outputs:
       sha: ${{ steps.update.outputs.sha }}
+      release_sha: ${{ steps.release.outputs.sha }}
+      force_release: ${{ inputs.force_release || false }}
 
     steps:
       - name: Checkout
@@ -26,8 +35,11 @@ jobs:
           ./update.sh
           echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
-  # Pushes made with GITHUB_TOKEN do not trigger other workflows,
-  # so build explicitly.
+      - name: Set release target
+        id: release
+        run: |
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+
   build:
     needs: check
     if: needs.check.outputs.sha != github.sha
@@ -40,10 +52,21 @@ jobs:
       checkout_ref: ${{ needs.check.outputs.sha }}
     secrets: inherit
 
-  # Create a GitHub release after the Docker images build successfully.
   release:
     needs: [check, build]
-    if: needs.check.outputs.sha != github.sha
+
+    if: |
+      always() &&
+      needs.check.result == 'success' &&
+      (
+        needs.check.outputs.sha != github.sha ||
+        needs.check.outputs.force_release == 'true'
+      ) &&
+      (
+        needs.build.result == 'success' ||
+        needs.build.result == 'skipped'
+      )
+
     runs-on: ubuntu-latest
 
     permissions:
@@ -60,6 +83,11 @@ jobs:
         run: |
           LATEST=$(jq -r 'to_entries[] | select(.value.tags | index("latest")) | .key' buildinfo.json)
           STABLE=$(jq -r 'to_entries[] | select(.value.tags | index("stable")) | .key' buildinfo.json)
+
+          if [[ -z "$LATEST" || "$LATEST" == "null" || -z "$STABLE" || "$STABLE" == "null" ]]; then
+            echo "Could not determine Factorio versions from buildinfo.json"
+            exit 1
+          fi
 
           echo "latest=$LATEST" >> "$GITHUB_OUTPUT"
           echo "stable=$STABLE" >> "$GITHUB_OUTPUT"
@@ -159,7 +187,7 @@ jobs:
             echo
             echo "### Rootless images"
             echo
-            echo "Rootless variants are also available. To use a rootless image, append \`-rootless\` to the desired tag."
+            echo "Rootless variants are also available. Append \`-rootless\` to the desired tag."
           } >> release-notes.md
 
       - name: Create GitHub Release
@@ -171,6 +199,11 @@ jobs:
         run: |
           RELEASE_TAG="factorio-${LATEST}-stable-${STABLE}"
           RELEASE_TITLE="Factorio ${LATEST} (stable: ${STABLE})"
+
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $RELEASE_TAG already exists. Skipping."
+            exit 0
+          fi
 
           gh release create "$RELEASE_TAG" \
             --repo "$GITHUB_REPOSITORY" \
