@@ -119,8 +119,9 @@ jobs:
           {
             echo "# Factorio $LATEST"
             echo
-
+            echo '```'
             extract_changelog "$LATEST"
+            echo '```'
 
             if [[ "$STABLE" != "$LATEST" ]]; then
               echo
@@ -128,8 +129,9 @@ jobs:
               echo
               echo "# Factorio $STABLE"
               echo
-
+              echo '```'
               extract_changelog "$STABLE"
+              echo '```'
             fi
 
             echo
